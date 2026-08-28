@@ -1,0 +1,18 @@
+# FineReaderAutoConvert
+# Target: CPython 3.8.x, Windows x86 (32-bit)
+
+# GUI
+PyQt5==5.15.10
+PyQt5-Qt5==5.15.2
+PyQt5-sip==12.13.0
+
+# PDF rendering / PyMuPDF
+PyMuPDF==1.23.26
+
+# DOCX generation
+python-docx==1.1.2
+lxml==5.2.1
+typing-extensions==4.12.2
+
+# EXE build
+PyInstaller==5.13.2

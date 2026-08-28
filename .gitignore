@@ -1,0 +1,6 @@
+/main_window.spec
+/dist/
+/build/
+/.venv/
+/config.json
+/.idea
