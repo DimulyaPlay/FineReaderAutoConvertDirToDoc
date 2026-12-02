@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import stat
@@ -9,18 +10,19 @@ import unittest
 from pathlib import Path
 from threading import Event, Timer
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import docx
 import fitz
 from PIL import Image
 from PyQt5 import QtCore, QtWidgets
 
-from job_state import JobState, canonical_path, file_version
+from job_state import ConversionReceipt, JobState, canonical_path, file_version
 from main_functions import (
     ConversionCancelled, ConversionError, PermanentConversionError, SourceChanged, main_agregator,
 )
 from main_window import IDENTITY_REFRESH_SECONDS, Ui_MainWindow, Worker
+from retention import Retention, SECONDS_PER_DAY
 
 
 class ConverterTests(unittest.TestCase):
@@ -176,6 +178,97 @@ class ConverterTests(unittest.TestCase):
         temporary = SimpleNamespace(st_mode=stat.S_IFREG, st_file_attributes=stat.FILE_ATTRIBUTE_TEMPORARY)
         self.assertIsNone(file_version(temporary))
 
+    def _record_image_conversion(self, state, source, completed_at):
+        cfg = self.converter
+        receipt = ConversionReceipt()
+        version = file_version(source.stat())
+        output = Path(cfg.save_to_docx_as_img(source, 75, version=version, receipt=receipt))
+        key = (canonical_path(source), canonical_path(output), 'P2I')
+        self.assertTrue(receipt.source and receipt.output)
+        state.complete(key, version, 1, receipt, completed_at)
+        return output
+
+    @unittest.skipUnless(os.name == 'nt', 'Verified Windows deletion')
+    def test_retention_uses_independent_ages_and_updates_owned_notices(self):
+        cfg = self.converter
+        cfg.toText = False
+        cfg.cleanup_pdf = cfg.cleanup_word = True
+        cfg.cleanup_pdf_days, cfg.cleanup_word_days = 4, 8
+        moment = 20 * SECONDS_PER_DAY
+        state = JobState(cfg.job_state_path)
+        output = self._record_image_conversion(state, self.source, moment - 5 * SECONDS_PER_DAY)
+        unrelated_pdf = self.incoming / 'unrelated.pdf'
+        unrelated_pdf.write_bytes(self.source.read_bytes())
+        unrelated_word = output.parent / 'manual.docx'
+        unrelated_word.write_bytes(output.read_bytes())
+        legacy = self.incoming / 'legacy.pdf'
+        legacy.write_bytes(self.source.read_bytes())
+        legacy_target = output.parent / cfg.output_name(legacy, 'P2I')
+        legacy_target.write_bytes(output.read_bytes())
+        state.save((canonical_path(legacy), canonical_path(legacy_target), 'P2I'),
+                   file_version(legacy.stat()), 'done', 1)
+        state.close()
+
+        state = JobState(cfg.job_state_path)
+        try:
+            worker = Worker(cfg, 'cleanup')
+            cleaner = Retention(cfg, worker._modes(), Event(), lambda message: None)
+            cleaner.run_once(state, moment)
+            self.assertFalse(self.source.exists())
+            self.assertTrue(output.exists())
+            old_notice, = self.incoming.glob('*4 дн.*.txt')
+            word_notice, = output.parent.glob('*8 дн.*.txt')
+            self.assertIn('завершения всех применимых режимов', old_notice.read_text(encoding='utf-8-sig'))
+            cfg.cleanup_pdf_days = 7
+            with output.open('rb'):
+                cleaner.run_once(state, moment + 4 * SECONDS_PER_DAY)
+                self.assertTrue(output.exists())
+            cleaner.run_once(state, moment + 4 * SECONDS_PER_DAY)
+            self.assertFalse(output.exists())
+            self.assertFalse(old_notice.exists())
+            self.assertEqual(len(list(self.incoming.glob('*7 дн.*.txt'))), 1)
+            self.assertTrue(all(path.exists() for path in (unrelated_pdf, unrelated_word, legacy, legacy_target)))
+            cfg.cleanup_pdf = cfg.cleanup_word = False
+            cleaner.run_once(state, moment)
+            self.assertFalse(word_notice.exists())
+            self.assertFalse(list(self.incoming.glob('*.txt')))
+        finally:
+            state.close()
+
+    @unittest.skipUnless(os.name == 'nt', 'Verified Windows deletion')
+    def test_retention_preserves_changed_and_incomplete_files(self):
+        cfg = self.converter
+        cfg.cleanup_pdf = cfg.cleanup_word = True
+        cfg.cleanup_pdf_days = cfg.cleanup_word_days = 1
+        moment = 10 * SECONDS_PER_DAY
+        state = JobState(cfg.job_state_path)
+        try:
+            incomplete = self.incoming / 'incomplete.pdf'
+            incomplete.write_bytes(self.source.read_bytes())
+            self._record_image_conversion(state, incomplete, moment)
+            key = (canonical_path(incomplete),
+                   canonical_path(Path(cfg.output_path_text) / cfg.output_name(incomplete, 'P2T')), 'P2T')
+            state.save(key, file_version(incomplete.stat()), 'failed', 1)
+            output = self._record_image_conversion(state, self.source, moment)
+            for path in (output, self.source):
+                original = path.stat()
+                data = path.read_bytes()
+                path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+                os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+                self.assertEqual(file_version(path.stat()), file_version(original))
+            cleaner = Retention(cfg, Worker(cfg, 'cleanup')._modes(), Event(), lambda message: None)
+            cleaner.run_once(state, moment + 2 * SECONDS_PER_DAY)
+            self.assertTrue(output.exists())
+            self.assertTrue(incomplete.exists())
+            self.assertTrue(self.source.exists())
+
+            cfg.toText = False
+            cleaner = Retention(cfg, Worker(cfg, 'cleanup')._modes(), Event(), lambda message: None)
+            cleaner.run_once(state, moment + 2 * SECONDS_PER_DAY)
+            self.assertTrue(self.source.exists())
+        finally:
+            state.close()
+
     def test_scanner_only_refreshes_identity_when_needed(self):
         cfg = self.converter
         worker = Worker(cfg, 'img')
@@ -281,6 +374,81 @@ class ConverterTests(unittest.TestCase):
             cfg.save_to_docx_as_img(self.source, 75, stopped)
         self.assertEqual(result.read_bytes(), old)
 
+    def test_conversion_requires_readable_published_file(self):
+        cfg = self.converter
+        replace = os.replace
+        target = Path(cfg.output_path_img) / cfg.output_name(self.source, 'P2I')
+        for remove, message in (
+            (True, 'Не удалось повторно открыть результат'),
+            (False, 'Опубликованный файл отличается от подготовленного'),
+        ):
+            with self.subTest(remove=remove):
+                def replace_then_interrupt(source, destination):
+                    replace(source, destination)
+                    self.assertEqual(destination, target)
+                    if remove:
+                        destination.unlink()
+                    else:
+                        destination.write_bytes(b'Incomplete result')
+
+                receipt = ConversionReceipt()
+                with patch('main_functions.os.replace', side_effect=replace_then_interrupt):
+                    with self.assertRaisesRegex(ConversionError, message):
+                        cfg.save_to_docx_as_img(self.source, 75, receipt=receipt)
+                self.assertEqual(receipt.output, '')
+
+    def test_network_verification_retries_a_transient_missing_file(self):
+        destination = MagicMock(spec=Path)
+        destination.__str__.return_value = r'\\srsfemida\word\result.docx'
+        with self.source.open('rb') as source:
+            header = source.read(8)
+        destination.open.side_effect = [FileNotFoundError(), self.source.open('rb')]
+        with patch('main_functions.time.sleep') as wait:
+            verified = self.converter._verify_published(destination, self.source.stat().st_size, header, None)
+        self.assertEqual(verified.st_size, self.source.stat().st_size)
+        self.assertEqual(destination.open.call_count, 2)
+        wait.assert_called_once_with(0.5)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows rename without overwrite')
+    def test_ocr_uses_an_alternate_name_without_overwriting_existing_document(self):
+        cfg = self.converter
+        preferred = Path(cfg.output_path_text) / cfg.output_name(self.source, 'P2T')
+        preferred.parent.mkdir()
+        existing = preferred.with_name(self.source.stem + '_распознано.docx')
+        existing.write_bytes(b'Previous document')
+        replace = os.replace
+
+        def fake_ocr(args, stop_event):
+            output = Path(args[args.index('/out') + 1])
+            document = docx.Document()
+            document.add_paragraph('Recognized text')
+            document.save(output)
+            return ''
+
+        def unlist_preferred(source, destination):
+            replace(source, destination)
+            self.assertEqual(destination, preferred)
+            destination.unlink()
+
+        receipt = ConversionReceipt()
+        version = file_version(self.source.stat())
+        with patch.object(cfg, '_run_command', side_effect=fake_ocr), patch(
+            'main_functions.os.replace', side_effect=unlist_preferred
+        ):
+            actual = Path(cfg.save_to_doc_as_text(self.source, version=version, receipt=receipt))
+        self.assertNotEqual(actual, existing)
+        self.assertTrue(actual.name.startswith(self.source.stem + '_распознано_'))
+        self.assertEqual(docx.Document(actual).paragraphs[0].text, 'Recognized text')
+        self.assertEqual(existing.read_bytes(), b'Previous document')
+        self.assertEqual(receipt.output_path, canonical_path(actual))
+        state = JobState(cfg.job_state_path)
+        try:
+            state.complete((canonical_path(self.source), canonical_path(preferred), 'P2T'),
+                           version, 1, receipt, 0)
+            self.assertEqual(state.expired_word(1), [(canonical_path(actual), receipt.output)])
+        finally:
+            state.close()
+
     def test_heif_without_decoder_and_with_normalized_tiff(self):
         source = self.incoming / 'scan.heic'
         source.write_bytes(b'HEIC placeholder for command fixture')
@@ -348,6 +516,39 @@ class ConverterTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(ui._workers)
             self.assertTrue(ui.pushButton_start.isEnabled())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows cleanup')
+    def test_cleanup_tab_can_run_without_conversion(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        window = QtWidgets.QMainWindow()
+        ui = Ui_MainWindow()
+        ui.setupUi(window, self.converter)
+        self.assertIn('Очистка', [ui.tabWidget.tabText(i) for i in range(ui.tabWidget.count())])
+        self.assertFalse(ui.cleanup_pdf.isChecked())
+        self.assertFalse(ui.cleanup_word.isChecked())
+        ui.checkBox_to_text.setChecked(False)
+        ui.checkBox_to_wordImages.setChecked(False)
+        ui.cleanup_pdf.setChecked(True)
+        ui.cleanup_pdf_days.setValue(12)
+        ui.start_worker_scan()
+        try:
+            deadline = time.monotonic() + 3
+            while not list(self.incoming.glob('*12 дн.*.txt')) and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertEqual(len(list(self.incoming.glob('*12 дн.*.txt'))), 1)
+            self.assertTrue(self.source.exists())
+            config = json.loads(Path(self.converter.config_path).read_text(encoding='utf-8'))
+            self.assertEqual((config['cleanup_pdf'], config['cleanup_pdf_days'], config['cleanup_word']),
+                             (True, 12, False))
+        finally:
+            ui.stop_worker_scan()
+            deadline = time.monotonic() + 3
+            while ui._workers and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertFalse(ui._workers)
 
 
 if __name__ == '__main__':

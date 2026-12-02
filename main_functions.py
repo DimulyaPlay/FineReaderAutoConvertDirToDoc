@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import logging
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
@@ -19,7 +21,7 @@ import fitz
 from docx.shared import Cm
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from job_state import canonical_path, file_version
+from job_state import canonical_path, file_version, proof_identity
 
 
 OCR_INPUT_EXTENSIONS = {
@@ -48,6 +50,10 @@ class PermanentConversionError(ConversionError):
 
 
 class SourceChanged(ConversionError):
+    pass
+
+
+class PublishedFileMissing(ConversionError):
     pass
 
 
@@ -122,6 +128,10 @@ class main_agregator:
             'max_attempts': 3,
             'imagemagick_path': '',
             'text_output_format': 'docx',
+            'cleanup_pdf': False,
+            'cleanup_pdf_days': 30,
+            'cleanup_word': False,
+            'cleanup_word_days': 30,
         }
 
     def read_create_config(self):
@@ -177,6 +187,10 @@ class main_agregator:
         self.max_attempts = self._config_int('max_attempts', 1, 10)
         output_format = self.cfg.get('text_output_format')
         self.text_output_format = 'doc' if output_format == 'doc' else 'docx'
+        self.cleanup_pdf = self.cfg.get('cleanup_pdf') is True
+        self.cleanup_pdf_days = self._config_int('cleanup_pdf_days', 1, 3650)
+        self.cleanup_word = self.cfg.get('cleanup_word') is True
+        self.cleanup_word_days = self._config_int('cleanup_word_days', 1, 3650)
         magick = self.cfg.get('imagemagick_path')
         self.imagemagick_path = os.path.abspath(magick) if isinstance(magick, str) and magick else None
         self.same_input_paths = canonical_path(self.input_path_img) == canonical_path(self.input_path_txt)
@@ -243,23 +257,38 @@ class main_agregator:
         return actual
 
     @classmethod
-    def _copy_file(cls, source, target, stop_event, flush=False):
+    def _copy_file(cls, source, target, stop_event, flush=False, prove=False):
+        digest = hashlib.sha256() if prove else None
         with open(source, 'rb') as input_file, open(target, 'wb') as output_file:
+            identity = proof_identity(os.fstat(input_file.fileno())) if prove and not flush else None
             while True:
                 cls._check_cancelled(stop_event)
                 data = input_file.read(1024 * 1024)
                 if not data:
                     break
                 output_file.write(data)
+                if digest is not None:
+                    digest.update(data)
             if flush:
                 output_file.flush()
                 os.fsync(output_file.fileno())
+            if digest is not None and not flush:
+                confirmed = proof_identity(os.fstat(input_file.fileno()))
+                if confirmed and identity == confirmed:
+                    return f'{confirmed}:{digest.hexdigest()}'
+        if digest is not None and flush:
+            identity = proof_identity(os.stat(target, follow_symlinks=False))
+            if identity:
+                return f'{identity}:{digest.hexdigest()}'
+        return ''
 
-    def _prepare_input(self, filepath, workspace, version, stop_event):
+    def _prepare_input(self, filepath, workspace, version, stop_event, receipt=None):
         suffix = Path(filepath).suffix.lower()
         staged = workspace / ('source' + suffix)
-        self._copy_file(filepath, staged, stop_event)
+        proof = self._copy_file(filepath, staged, stop_event, prove=receipt is not None and suffix == '.pdf')
         self._check_source(filepath, version)
+        if receipt is not None:
+            receipt.source = proof
 
         if suffix in WEBP_EXTENSIONS:
             normalized = workspace / 'source.png'
@@ -297,13 +326,74 @@ class main_agregator:
 
         return staged
 
-    def _publish(self, staged, output, filepath, version, stop_event):
-        with tempfile.TemporaryDirectory(prefix='.pdf2word-', dir=output.parent) as temp_dir:
-            ready = Path(temp_dir) / output.name
-            self._copy_file(staged, ready, stop_event, flush=True)
+    def _publish(self, staged, output, filepath, version, stop_event, receipt=None, replace_existing=True):
+        with staged.open('rb') as snapshot:
+            expected_size = os.fstat(snapshot.fileno()).st_size
+            expected_header = snapshot.read(8)
+        descriptor, name = tempfile.mkstemp(prefix='pdf2word-export-', suffix='.tmp', dir=output.parent)
+        os.close(descriptor)
+        ready = Path(name)
+        try:
+            proof = self._copy_file(staged, ready, stop_event, flush=True, prove=receipt is not None)
             self._check_source(filepath, version)
             self._check_cancelled(stop_event)
-            os.replace(ready, output)
+            if replace_existing:
+                os.replace(ready, output)
+            else:
+                # Windows rename preserves an existing destination.
+                os.rename(ready, output)
+        finally:
+            ready.unlink(missing_ok=True)
+
+        info = self._verify_published(output, expected_size, expected_header, stop_event)
+        if receipt is not None:
+            receipt.output = proof if proof and proof_identity(info) == proof.rpartition(':')[0] else ''
+            receipt.output_path = os.path.normcase(os.path.join(canonical_path(output.parent), output.name))
+
+    def _verify_published(self, output, expected_size, expected_header, stop_event):
+        # A Windows SMB client can briefly cache a negative lookup after a rename.
+        delays = (0, 0.5, 1, 2, 3, 4) if str(output).startswith('\\\\') else (0,)
+        for attempt, delay in enumerate(delays):
+            if delay:
+                if stop_event is None:
+                    time.sleep(delay)
+                else:
+                    stop_event.wait(delay)
+            self._check_cancelled(stop_event)
+            try:
+                with output.open('rb') as published:
+                    info = os.fstat(published.fileno())
+                    if file_version(info) is None:
+                        raise ConversionError(f'Результат недоступен как обычный видимый файл: {output}')
+                    if info.st_size != expected_size or published.read(8) != expected_header:
+                        raise ConversionError(f'Опубликованный файл отличается от подготовленного: {output}')
+                    return info
+            except OSError as exc:
+                message = f'Не удалось повторно открыть результат по конечному пути {output}: {exc}'
+                if not isinstance(exc, FileNotFoundError):
+                    raise ConversionError(message) from exc
+                if attempt == len(delays) - 1:
+                    raise PublishedFileMissing(message) from exc
+
+    def _publish_text(self, staged, output, filepath, version, stop_event, receipt):
+        try:
+            self._publish(staged, output, filepath, version, stop_event, receipt)
+            return output
+        except PublishedFileMissing:
+            if os.name != 'nt':
+                raise
+            self.logger.warning('Основное имя результата недоступно после экспорта: %s', output)
+        name = filepath.stem
+        if filepath.suffix.lower() != '.pdf':
+            name += '_' + filepath.suffix.lstrip('.')
+        fallback = output.with_name(f'{name}_распознано{output.suffix}')
+        try:
+            self._publish(staged, fallback, filepath, version, stop_event, receipt, replace_existing=False)
+        except FileExistsError:
+            token = uuid.uuid4().hex[:8]
+            fallback = output.with_name(f'{name}_распознано_{token}{output.suffix}')
+            self._publish(staged, fallback, filepath, version, stop_event, receipt, replace_existing=False)
+        return fallback
 
     @staticmethod
     def _check_document(document):
@@ -319,7 +409,7 @@ class main_agregator:
         except fitz.FileDataError as exc:
             raise PermanentConversionError('Файл повреждён или имеет неверный формат') from exc
 
-    def save_to_docx_as_img(self, filepath, dpi, stop_event=None, version=None):
+    def save_to_docx_as_img(self, filepath, dpi, stop_event=None, version=None, receipt=None):
         if not self.is_supported_image_doc_file(filepath):
             raise PermanentConversionError('Неподдерживаемый формат для режима «В изображения»')
         filepath = Path(filepath).absolute()
@@ -329,11 +419,11 @@ class main_agregator:
 
         with tempfile.TemporaryDirectory(prefix='pdf2word-') as temp_dir:
             workspace = Path(temp_dir)
-            staged = self._prepare_input(filepath, workspace, version, stop_event)
+            staged = self._prepare_input(filepath, workspace, version, stop_event, receipt)
             result = workspace / 'result.docx'
             self._render_document(staged, result, dpi, stop_event)
             self._validate_docx(result)
-            self._publish(result, output, filepath, version, stop_event)
+            self._publish(result, output, filepath, version, stop_event, receipt)
         return str(output)
 
     def _render_document(self, source, output, dpi, stop_event):
@@ -468,7 +558,7 @@ class main_agregator:
         except (ValueError, KeyError, zipfile.BadZipFile) as exc:
             raise ConversionError('Созданный DOCX не удалось открыть') from exc
 
-    def save_to_doc_as_text(self, filepath, stop_event=None, version=None):
+    def save_to_doc_as_text(self, filepath, stop_event=None, version=None, receipt=None):
         if not self.is_supported_ocr_file(filepath):
             raise PermanentConversionError('Неподдерживаемый формат для режима «В текст»')
         if not os.path.isfile(self.finecmd_path):
@@ -481,7 +571,7 @@ class main_agregator:
 
         with tempfile.TemporaryDirectory(prefix='pdf2word-') as temp_dir:
             workspace = Path(temp_dir)
-            staged = self._prepare_input(filepath, workspace, version, stop_event)
+            staged = self._prepare_input(filepath, workspace, version, stop_event, receipt)
             if staged.suffix == '.pdf':
                 with MUPDF_LOCK, self._open_document(staged) as pdf:
                     self._check_document(pdf)
@@ -494,7 +584,7 @@ class main_agregator:
                     '/out', str(result), '/report', str(report), '/quit',
                 ], stop_event)
                 self._validate_fine_reader_output(result, self._parse_report(self._read_report(report)))
-                self._publish(result, output, filepath, version, stop_event)
+                output = self._publish_text(result, output, filepath, version, stop_event, receipt)
             except (ConversionCancelled, SourceChanged):
                 raise
             except (ConversionError, OSError) as exc:

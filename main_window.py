@@ -9,10 +9,11 @@ from contextlib import closing
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
-from job_state import JobState, canonical_path, file_version
+from job_state import ConversionReceipt, JobState, canonical_path, file_version
 from main_functions import (
     ConversionCancelled, PermanentConversionError, SourceChanged, ctime, main_agregator,
 )
+from retention import CLEANUP_INTERVAL, Retention
 
 IDENTITY_REFRESH_SECONDS = 60
 
@@ -21,10 +22,11 @@ class Worker(QObject):
     add_string_to_log = pyqtSignal(str)
     finished = pyqtSignal()
 
-    def __init__(self, agregator, worker_type):
+    def __init__(self, agregator, worker_type, remove_old_notices=False):
         super().__init__()
         self.tagregator = agregator
         self.worker_type = worker_type
+        self.remove_old_notices = remove_old_notices
         self._stop_event = threading.Event()
         self._observed = {}
         self._refresh_identity_at = 0
@@ -37,10 +39,10 @@ class Worker(QObject):
     def _modes(self):
         cfg = self.tagregator
         modes = []
-        if cfg.toText and self.worker_type in ('both', 'txt'):
+        if cfg.toText and self.worker_type in ('both', 'txt', 'cleanup'):
             modes.append(('P2T', cfg.input_path_txt, cfg.output_path_text,
                           cfg.toTextPrefix if cfg.toTextUsePrefix else '', cfg.is_supported_ocr_file))
-        if cfg.toImg and self.worker_type in ('both', 'img'):
+        if cfg.toImg and self.worker_type in ('both', 'img', 'cleanup'):
             modes.append(('P2I', cfg.input_path_img, cfg.output_path_img,
                           cfg.toImgPrefix if cfg.toImgUsePrefix else '', cfg.is_supported_image_doc_file))
         return modes
@@ -87,11 +89,12 @@ class Worker(QObject):
         delay = min(3600, cfg.retry_delay * 2 ** attempts)
         state.save(key, version, 'running', attempts + 1, time.time() + delay)
         self._log(f'Начата обработка {mode}: {path}')
+        receipt = ConversionReceipt()
         try:
             if mode == 'P2T':
-                output = cfg.save_to_doc_as_text(path, self._stop_event, version)
+                output = cfg.save_to_doc_as_text(path, self._stop_event, version, receipt)
             else:
-                output = cfg.save_to_docx_as_img(path, cfg.dpi, self._stop_event, version)
+                output = cfg.save_to_docx_as_img(path, cfg.dpi, self._stop_event, version, receipt)
         except ConversionCancelled:
             state.save(key, version, 'pending', attempts)
             return
@@ -112,7 +115,7 @@ class Worker(QObject):
                 state.save(key, version, 'retry', attempts, time.time() + delay, error)
                 self._log(f'Ошибка {mode}: {path}. {short_error}. Повтор через {delay} сек.')
         else:
-            state.save(key, version, 'done', attempts + 1)
+            state.complete(key, version, attempts + 1, receipt, time.time())
             self._terminal[key] = version
             self._log(f'{mode} завершена: {output}')
 
@@ -171,24 +174,34 @@ class Worker(QObject):
         self._log(f'Сканирование запущено: {self.worker_type}')
         try:
             modes = self._modes()
-            folder = modes[0][1]
-            input_key = canonical_path(folder)
-            destinations = [(mode, canonical_path(target), prefix, supports)
-                            for mode, _, target, prefix, supports in modes]
             with closing(JobState(self.tagregator.job_state_path)) as state:
-                while not self._stop_event.is_set():
-                    entries = self._scan(folder)
-                    if entries is not None:
-                        self._process_scan(state, entries, input_key, destinations)
-                    delay = (self.tagregator.delay if entries is not None
-                             else max(self.tagregator.delay, 5))
-                    self._stop_event.wait(delay)
+                if self.worker_type == 'cleanup':
+                    retention = Retention(self.tagregator, modes, self._stop_event, self._log)
+                    while not self._stop_event.is_set():
+                        retention.run_once(state)
+                        self._stop_event.wait(CLEANUP_INTERVAL)
+                else:
+                    if self.remove_old_notices:
+                        Retention(self.tagregator, modes, self._stop_event, self._log).sync_notices(state)
+                    self._watch_directory(state, modes)
         except Exception:
             self.tagregator.logger.exception('Критическая ошибка потока %s', self.worker_type)
             self._log(f'Критическая ошибка потока:\n{traceback.format_exc()}')
         finally:
             self._log(f'Сканирование остановлено: {self.worker_type}')
             self.finished.emit()
+
+    def _watch_directory(self, state, modes):
+        folder = modes[0][1]
+        input_key = canonical_path(folder)
+        destinations = [(mode, canonical_path(target), prefix, supports)
+                        for mode, _, target, prefix, supports in modes]
+        while not self._stop_event.is_set():
+            entries = self._scan(folder)
+            if entries is not None:
+                self._process_scan(state, entries, input_key, destinations)
+            delay = self.tagregator.delay if entries is not None else max(self.tagregator.delay, 5)
+            self._stop_event.wait(delay)
 
 
 class Ui_MainWindow(QObject):
@@ -307,6 +320,7 @@ class Ui_MainWindow(QObject):
         self.spinBox_dpi.setMaximum(600)
         self.spinBox_dpi.setSingleStep(75)
         self.spinBox_dpi.setValue(agregator.dpi)
+        self._setup_cleanup_tab(font)
         self.label_delay = QtWidgets.QLabel(self.centralwidget)
         self.label_delay.setGeometry(QtCore.QRect(10, 245, 211, 21))
         self.label_delay.setFont(font)
@@ -343,6 +357,34 @@ class Ui_MainWindow(QObject):
         MainWindow.setStatusBar(self.statusBar)
         self.retranslateUi(MainWindow)
         QtCore.QMetaObject.connectSlotsByName(MainWindow)
+
+    def _setup_cleanup_tab(self, font):
+        cfg = self.agregator
+        tab = QtWidgets.QWidget()
+        tab.setFont(font)
+        form = QtWidgets.QFormLayout(tab)
+        self.cleanup_pdf = QtWidgets.QCheckBox('Удалять обработанные PDF')
+        self.cleanup_word = QtWidgets.QCheckBox('Удалять созданные файлы Word')
+        self.cleanup_pdf_days = QtWidgets.QSpinBox()
+        self.cleanup_word_days = QtWidgets.QSpinBox()
+        for checkbox, spinbox, enabled, days in (
+            (self.cleanup_pdf, self.cleanup_pdf_days, cfg.cleanup_pdf, cfg.cleanup_pdf_days),
+            (self.cleanup_word, self.cleanup_word_days, cfg.cleanup_word, cfg.cleanup_word_days),
+        ):
+            checkbox.setChecked(enabled)
+            spinbox.setRange(1, 3650)
+            spinbox.setValue(days)
+            spinbox.setEnabled(enabled)
+            checkbox.toggled.connect(spinbox.setEnabled)
+            form.addRow(checkbox)
+            form.addRow('Хранить, дней', spinbox)
+        details = QtWidgets.QLabel(
+            'Используются папки из вкладок конвертации. Срок считается от успешной '
+            'обработки PDF или создания Word. Очистка работает после запуска мониторинга.'
+        )
+        details.setWordWrap(True)
+        form.addRow(details)
+        self.tabWidget.addTab(tab, 'Очистка')
 
     def retranslateUi(self, MainWindow):
         _translate = QtCore.QCoreApplication.translate
@@ -381,7 +423,9 @@ class Ui_MainWindow(QObject):
 
     def _create_worker(self, worker_type):
         thread = QThread(self.mw)
-        worker = Worker(self.agregator, worker_type)
+        cfg = self.agregator
+        remove_old_notices = not self._workers and not (cfg.cleanup_pdf or cfg.cleanup_word)
+        worker = Worker(cfg, worker_type, remove_old_notices)
         worker.moveToThread(thread)
         worker.add_string_to_log.connect(self.addLogRow)
         worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
@@ -403,17 +447,21 @@ class Ui_MainWindow(QObject):
                 self.addLogRow(f'{ctime()} - {error}')
             self.statusBar.showMessage('Ошибка настроек')
             return
-        if not self.agregator.toText and not self.agregator.toImg:
-            self.addLogRow('Не выбран ни один режим обработки.')
+        cfg = self.agregator
+        cleanup_enabled = cfg.cleanup_pdf or cfg.cleanup_word
+        if not (cfg.toText or cfg.toImg or cleanup_enabled):
+            self.addLogRow('Включите конвертацию или очистку.')
             return
 
-        if self.agregator.same_input_paths:
+        if cfg.same_input_paths and (cfg.toText or cfg.toImg):
             self._create_worker('both')
         else:
-            if self.agregator.toText:
+            if cfg.toText:
                 self._create_worker('txt')
-            if self.agregator.toImg:
+            if cfg.toImg:
                 self._create_worker('img')
+        if cleanup_enabled:
+            self._create_worker('cleanup')
 
         self.pushButton_stop.setDisabled(False)
         self.pushButton_start.setDisabled(True)
@@ -491,6 +539,10 @@ class Ui_MainWindow(QObject):
         cfg['toTextPrefix'] = self.lineEdit_text_prefix.text()
         cfg['toImgPrefix'] = self.lineEdit_img_prefix.text()
         cfg['dpi'] = self.spinBox_dpi.value()
+        cfg['cleanup_pdf'] = self.cleanup_pdf.isChecked()
+        cfg['cleanup_pdf_days'] = self.cleanup_pdf_days.value()
+        cfg['cleanup_word'] = self.cleanup_word.isChecked()
+        cfg['cleanup_word_days'] = self.cleanup_word_days.value()
         try:
             self.agregator.cfg = cfg
             self.agregator.write_config_to_file()
