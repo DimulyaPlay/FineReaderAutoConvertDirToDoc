@@ -4,3 +4,5 @@
 /.venv/
 /config.json
 /.idea
+/jobs.sqlite3*
+/converter.lock

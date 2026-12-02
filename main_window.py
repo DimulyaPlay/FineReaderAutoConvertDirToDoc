@@ -4,11 +4,17 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import closing
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 
-from main_functions import ConversionCancelled, ConversionError, ctime, main_agregator
+from job_state import JobState, canonical_path, file_version
+from main_functions import (
+    ConversionCancelled, PermanentConversionError, SourceChanged, ctime, main_agregator,
+)
+
+IDENTITY_REFRESH_SECONDS = 60
 
 
 class Worker(QObject):
@@ -20,152 +26,177 @@ class Worker(QObject):
         self.tagregator = agregator
         self.worker_type = worker_type
         self._stop_event = threading.Event()
-        self._known_files = set()
-        self._pending = {}
-        self._last_retry = {}
+        self._observed = {}
+        self._refresh_identity_at = 0
+        self._terminal = {}
+        self._directory_error = None
 
     def stop(self):
         self._stop_event.set()
 
-    def _input_path(self):
-        if self.worker_type == 'both':
-            return self.tagregator.input_path_txt if self.tagregator.toText else self.tagregator.input_path_img
-        if self.worker_type == 'img':
-            return self.tagregator.input_path_img
-        return self.tagregator.input_path_txt
+    def _modes(self):
+        cfg = self.tagregator
+        modes = []
+        if cfg.toText and self.worker_type in ('both', 'txt'):
+            modes.append(('P2T', cfg.input_path_txt, cfg.output_path_text,
+                          cfg.toTextPrefix if cfg.toTextUsePrefix else '', cfg.is_supported_ocr_file))
+        if cfg.toImg and self.worker_type in ('both', 'img'):
+            modes.append(('P2I', cfg.input_path_img, cfg.output_path_img,
+                          cfg.toImgPrefix if cfg.toImgUsePrefix else '', cfg.is_supported_image_doc_file))
+        return modes
 
-    @staticmethod
-    def _safe_listdir(path):
+    def _log(self, message):
+        self.add_string_to_log.emit(f'{ctime()} - {message}')
+
+    def _scan(self, folder):
         try:
-            return set(os.listdir(path)), None
+            with os.scandir(folder) as entries:
+                files = list(entries)
         except OSError as exc:
-            return set(), exc
+            message = str(exc)
+            if self._directory_error != message:
+                self._log(f'Папка сканирования недоступна: {message}')
+                self.tagregator.logger.warning('Папка %s недоступна: %s', folder, message)
+            self._directory_error = message
+            self._observed.clear()
+            return None
 
-    def _wait_or_stop(self, seconds):
-        return self._stop_event.wait(max(0.1, float(seconds)))
+        if self._directory_error is not None:
+            self._log(f'Доступ к папке восстановлен: {folder}')
+            self._directory_error = None
+        return files
 
-    def _file_is_stable(self, filepath):
+    def _process_job(self, state, key, version, path):
+        if self._terminal.get(key) == version:
+            return
+        mode = key[2]
+        status, attempts, retry_at = state.get(key, version) or ('pending', 0, 0)
+        if status in ('done', 'failed'):
+            self._terminal[key] = version
+            return
+        cfg = self.tagregator
+        if status == 'running' and attempts >= cfg.max_attempts:
+            error = 'Обработка прервана после исчерпания числа попыток'
+            state.save(key, version, 'failed', attempts, error=error)
+            self._terminal[key] = version
+            self._log(f'{mode} завершилась с ошибкой: {path}. {error}')
+            return
+        if time.time() < retry_at:
+            return
+
+        delay = min(3600, cfg.retry_delay * 2 ** attempts)
+        state.save(key, version, 'running', attempts + 1, time.time() + delay)
+        self._log(f'Начата обработка {mode}: {path}')
         try:
-            stat = os.stat(filepath)
-        except OSError:
-            return False
+            if mode == 'P2T':
+                output = cfg.save_to_doc_as_text(path, self._stop_event, version)
+            else:
+                output = cfg.save_to_docx_as_img(path, cfg.dpi, self._stop_event, version)
+        except ConversionCancelled:
+            state.save(key, version, 'pending', attempts)
+            return
+        except SourceChanged:
+            state.save(key, version, 'pending', attempts)
+            self._observed.pop(path, None)
+            self._log(f'Исходный файл изменился, ожидается стабильная версия: {path}')
+        except Exception as exc:
+            attempts += 1
+            error = str(exc) or type(exc).__name__
+            short_error = ' '.join(error.split())[:350]
+            cfg.logger.exception('Ошибка %s, попытка %d, файл %s', mode, attempts, path)
+            if isinstance(exc, PermanentConversionError) or attempts >= cfg.max_attempts:
+                state.save(key, version, 'failed', attempts, error=error)
+                self._terminal[key] = version
+                self._log(f'{mode} завершилась с ошибкой: {path}. {short_error}')
+            else:
+                state.save(key, version, 'retry', attempts, time.time() + delay, error)
+                self._log(f'Ошибка {mode}: {path}. {short_error}. Повтор через {delay} сек.')
+        else:
+            state.save(key, version, 'done', attempts + 1)
+            self._terminal[key] = version
+            self._log(f'{mode} завершена: {output}')
 
-        signature = (stat.st_size, stat.st_mtime_ns)
+    def _process_scan(self, state, entries, input_key, modes):
         now = time.monotonic()
-        previous = self._pending.get(filepath)
-        if previous is None or previous[0] != signature:
-            self._pending[filepath] = (signature, now)
-            return False
-        return now - previous[1] >= self.tagregator.file_stable_seconds
+        refresh_identity = now >= self._refresh_identity_at
+        if refresh_identity:
+            self._refresh_identity_at = now + IDENTITY_REFRESH_SECONDS
+        filenames = {entry.path for entry in entries}
+        self._observed = {path: value for path, value in self._observed.items() if path in filenames}
+        present_keys = {os.path.normcase(os.path.join(input_key, entry.name)) for entry in entries}
+        self._terminal = {key: value for key, value in self._terminal.items() if key[0] in present_keys}
+        for entry in entries:
+            if self._stop_event.is_set():
+                break
+            if entry.name.startswith(('.', '~$')):
+                continue
+            eligible = [(mode, target) for mode, target, prefix, supports in modes
+                        if entry.name.startswith(prefix) and supports(entry.name)]
+            if not eligible:
+                continue
+            observed = self._observed.get(entry.path)
+            try:
+                # Windows can get these from the directory listing, but omits the file identifier.
+                listed_version = file_version(entry.stat(follow_symlinks=False))
+                if listed_version is None:
+                    self._observed.pop(entry.path, None)
+                    continue
+                if refresh_identity or observed is None or observed[0] != listed_version:
+                    version = file_version(os.stat(entry.path, follow_symlinks=False))
+                else:
+                    version = observed[1]
+            except OSError:
+                self._observed.pop(entry.path, None)
+                continue
+            if version is None:
+                self._observed.pop(entry.path, None)
+                continue
 
-    def _eligible_by_prefix(self, filename, mode):
-        if mode == 'txt':
-            return (not self.tagregator.toTextUsePrefix) or filename.startswith(self.tagregator.toTextPrefix)
-        return (not self.tagregator.toImgUsePrefix) or filename.startswith(self.tagregator.toImgPrefix)
-
-    def _process_file(self, filepath, filename, work_counter):
-        completed_any = False
-
-        if self.tagregator.toText and self.worker_type in ('both', 'txt') and self._eligible_by_prefix(filename, 'txt'):
-            if self.tagregator.is_supported_ocr_file(filepath):
-                self.add_string_to_log.emit(f'{ctime()} - Начата процедура P2T для {filepath}')
-                out = self.tagregator.save_to_doc_as_text(filepath, self._stop_event)
-                self.add_string_to_log.emit(f'№{work_counter}. {ctime()} - P2T завершена: {out}')
-                work_counter += 1
-                completed_any = True
-            else:
-                self.add_string_to_log.emit(f'{ctime()} - P2T пропущен неподдерживаемый формат: {filepath}')
-
-        if self.tagregator.toImg and self.worker_type in ('both', 'img') and self._eligible_by_prefix(filename, 'img'):
-            if self.tagregator.is_supported_image_doc_file(filepath):
-                self.add_string_to_log.emit(f'{ctime()} - Начата процедура P2I для {filepath}')
-                out = self.tagregator.save_to_docx_as_img(filepath, self.tagregator.dpi, self._stop_event)
-                self.add_string_to_log.emit(f'№{work_counter}. {ctime()} - P2I завершена: {out}')
-                work_counter += 1
-                completed_any = True
-            else:
-                self.add_string_to_log.emit(f'{ctime()} - P2I пропущен: режим поддерживает только PDF: {filepath}')
-
-        return completed_any, work_counter
+            if observed is None or observed[1] != version:
+                self._observed[entry.path] = (listed_version, version, now)
+                continue
+            if observed[0] != listed_version:
+                self._observed[entry.path] = (listed_version, version, observed[2])
+            if now - observed[2] < self.tagregator.file_stable_seconds:
+                continue
+            source_key = os.path.normcase(os.path.join(input_key, entry.name))
+            for mode, target in eligible:
+                if self._stop_event.is_set() or entry.path not in self._observed:
+                    break
+                output_key = os.path.normcase(os.path.join(target, self.tagregator.output_name(entry.name, mode)))
+                self._process_job(state, (source_key, output_key, mode), version, entry.path)
 
     @QtCore.pyqtSlot()
     def run(self):
-        input_path = self._input_path()
-        files, error = self._safe_listdir(input_path)
-        if error:
-            self.add_string_to_log.emit(f'{ctime()} - Папка сканирования недоступна: {error}')
-        self._known_files = files
-        self.add_string_to_log.emit(f'{ctime()} - Сканирование запущено: {self.worker_type}')
-        work_counter = 1
-
+        self._log(f'Сканирование запущено: {self.worker_type}')
         try:
-            while not self._stop_event.is_set():
-                files, error = self._safe_listdir(input_path)
-                if error:
-                    self.add_string_to_log.emit(f'{ctime()} - Ошибка доступа к папке {input_path}: {error}')
-                    if self._wait_or_stop(max(self.tagregator.delay, 5)):
-                        break
-                    continue
-
-                new_files = files - self._known_files
-                for name in new_files:
-                    self._pending.setdefault(os.path.join(input_path, name), (None, time.monotonic()))
-                self._known_files = files
-
-                for filepath in list(self._pending):
-                    if self._stop_event.is_set():
-                        break
-                    if not os.path.isfile(filepath):
-                        self._pending.pop(filepath, None)
-                        self._last_retry.pop(filepath, None)
-                        continue
-                    if not self._file_is_stable(filepath):
-                        continue
-
-                    last_retry = self._last_retry.get(filepath, 0)
-                    if time.monotonic() - last_retry < self.tagregator.retry_delay:
-                        continue
-
-                    filename = os.path.basename(filepath)
-                    try:
-                        completed, work_counter = self._process_file(filepath, filename, work_counter)
-                        # Даже если файл не подходит выбранному режиму/префиксу, повторно его гонять не нужно.
-                        self._pending.pop(filepath, None)
-                        self._last_retry.pop(filepath, None)
-                        if not completed:
-                            self.tagregator.logger.info('Файл пропущен согласно настройкам: %s', filepath)
-                    except ConversionCancelled:
-                        self._pending.pop(filepath, None)
-                        break
-                    except (ConversionError, OSError, ValueError) as exc:
-                        self._last_retry[filepath] = time.monotonic()
-                        self.add_string_to_log.emit(
-                            f'{ctime()} - Ошибка обработки {filepath}: {exc}. Повтор через {self.tagregator.retry_delay} сек.'
-                        )
-                        self.tagregator.logger.exception('Ошибка обработки %s', filepath)
-                    except Exception as exc:
-                        self._last_retry[filepath] = time.monotonic()
-                        self.add_string_to_log.emit(
-                            f'{ctime()} - Непредвиденная ошибка {filepath}: {exc}. Файл останется в очереди.'
-                        )
-                        self.tagregator.logger.exception('Непредвиденная ошибка worker для %s', filepath)
-
-                if self._wait_or_stop(self.tagregator.delay):
-                    break
+            modes = self._modes()
+            folder = modes[0][1]
+            input_key = canonical_path(folder)
+            destinations = [(mode, canonical_path(target), prefix, supports)
+                            for mode, _, target, prefix, supports in modes]
+            with closing(JobState(self.tagregator.job_state_path)) as state:
+                while not self._stop_event.is_set():
+                    entries = self._scan(folder)
+                    if entries is not None:
+                        self._process_scan(state, entries, input_key, destinations)
+                    delay = (self.tagregator.delay if entries is not None
+                             else max(self.tagregator.delay, 5))
+                    self._stop_event.wait(delay)
         except Exception:
             self.tagregator.logger.exception('Критическая ошибка потока %s', self.worker_type)
-            self.add_string_to_log.emit(f'{ctime()} - Критическая ошибка потока:\n{traceback.format_exc()}')
+            self._log(f'Критическая ошибка потока:\n{traceback.format_exc()}')
         finally:
-            self.add_string_to_log.emit(f'{ctime()} - Сканирование остановлено: {self.worker_type}')
+            self._log(f'Сканирование остановлено: {self.worker_type}')
             self.finished.emit()
 
 
-class Ui_MainWindow(object):
+class Ui_MainWindow(QObject):
     def setupUi(self, MainWindow, agregator):
         self.mw = MainWindow
         self.agregator = agregator
-        self._workers = []
-        self._threads = []
+        self._workers = {}
+        self._quitting = False
 
         MainWindow.setFixedSize(335, 480)
         MainWindow.setWindowIcon(QtGui.QIcon(agregator.icon))
@@ -296,7 +327,7 @@ class Ui_MainWindow(object):
         self.pushButton_save = QtWidgets.QPushButton(self.centralwidget)
         self.pushButton_save.setGeometry(QtCore.QRect(180, 270, 141, 31))
         self.pushButton_save.setFont(font)
-        self.pushButton_save.clicked.connect(self.apply_settings)
+        self.pushButton_save.clicked.connect(lambda: self.apply_settings())
 
         self.plainTextEdit_logger = QtWidgets.QPlainTextEdit(self.centralwidget)
         self.plainTextEdit_logger.setGeometry(QtCore.QRect(5, 310, 320, 148))
@@ -318,7 +349,7 @@ class Ui_MainWindow(object):
         MainWindow.setWindowTitle(_translate('MainWindow', 'PDFtoWORD'))
         self.label_import_txt.setText(_translate('MainWindow', 'Введите путь для импорта сканов'))
         self.label_import_img.setText(_translate('MainWindow', 'Введите путь для импорта сканов'))
-        self.label_export_text.setText(_translate('MainWindow', 'Введите путь для экспорта в .doc (FineReader)'))
+        self.label_export_text.setText(_translate('MainWindow', 'Папка экспорта в Word (FineReader)'))
         self.label_delay.setText(_translate('MainWindow', 'Периодичность сканирования, сек:'))
         self.toolButton_choose_import_path_text.setText(_translate('MainWindow', '...'))
         self.toolButton_choose_export_text_path.setText(_translate('MainWindow', '...'))
@@ -330,14 +361,16 @@ class Ui_MainWindow(object):
         self.checkBox_to_wordImages.setText(_translate('MainWindow', 'Сохранять как изображения в word'))
         self.label_export_img.setText(_translate('MainWindow', 'Введите путь для экспорта в .docx'))
         self.toolButton_choose_finecmd_path.setText(_translate('MainWindow', '...'))
-        self.label_finecmd_path.setText(_translate('MainWindow', 'Введите путь к FineCmd.exe'))
+        self.label_finecmd_path.setText(_translate('MainWindow', 'Путь к FineCmd.exe / FineReaderOCR.exe'))
         self.label_dpi.setText(_translate('MainWindow', 'DPI растеризации изображений:'))
         self.pushButton_start.setText(_translate('MainWindow', 'Запустить'))
         self.pushButton_stop.setText(_translate('MainWindow', 'Остановить'))
         self.pushButton_save.setText(_translate('MainWindow', 'Сохранить параметры'))
 
     def openFileNameDialog(self, lineEdit):
-        filepath = QtWidgets.QFileDialog.getOpenFileName(self.mw, 'Укажите путь до FineCmd.exe')
+        filepath = QtWidgets.QFileDialog.getOpenFileName(
+            self.mw, 'Укажите путь к FineCmd.exe или FineReaderOCR.exe', '', 'Программы (*.exe)'
+        )
         if filepath and filepath[0]:
             lineEdit.setText(filepath[0])
 
@@ -351,17 +384,15 @@ class Ui_MainWindow(object):
         worker = Worker(self.agregator, worker_type)
         worker.moveToThread(thread)
         worker.add_string_to_log.connect(self.addLogRow)
-        worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        worker.finished.connect(thread.quit, QtCore.Qt.DirectConnection)
+        thread.finished.connect(worker.deleteLater)
         thread.started.connect(worker.run)
         thread.finished.connect(self._on_thread_finished)
-        self._workers.append(worker)
-        self._threads.append(thread)
+        self._workers[thread] = worker
         thread.start()
 
     def start_worker_scan(self):
-        if any(thread.isRunning() for thread in self._threads):
+        if self._workers or self._quitting:
             return
         if not self.apply_settings(show_success=False):
             return
@@ -376,8 +407,6 @@ class Ui_MainWindow(object):
             self.addLogRow('Не выбран ни один режим обработки.')
             return
 
-        self._workers = []
-        self._threads = []
         if self.agregator.same_input_paths:
             self._create_worker('both')
         else:
@@ -388,62 +417,67 @@ class Ui_MainWindow(object):
 
         self.pushButton_stop.setDisabled(False)
         self.pushButton_start.setDisabled(True)
+        self.pushButton_save.setDisabled(True)
         self.statusBar.showMessage('Сканирование запущено')
 
     def addLogRow(self, string):
         self.plainTextEdit_logger.appendPlainText(string)
 
-    def stop_worker_scan(self, wait=True):
-        for worker in list(self._workers):
+    @QtCore.pyqtSlot()
+    def stop_worker_scan(self):
+        for worker in self._workers.values():
             worker.stop()
+        if self._workers:
+            self.pushButton_stop.setDisabled(True)
+            self.statusBar.showMessage('Сканирование останавливается…')
 
-        if wait:
-            for thread in list(self._threads):
-                if thread.isRunning() and not thread.wait(15000):
-                    self.addLogRow(f'{ctime()} - Поток не завершился за 15 сек.; ожидается завершение текущей операции.')
-
-        self.statusBar.showMessage('Сканирование останавливается...' if any(t.isRunning() for t in self._threads) else 'Сканирование не запущено')
-        if not any(t.isRunning() for t in self._threads):
-            self._set_stopped_ui()
-
+    @QtCore.pyqtSlot()
     def _on_thread_finished(self):
-        if not any(thread.isRunning() for thread in self._threads):
-            self._set_stopped_ui()
+        thread = self.sender()
+        self._workers.pop(thread, None)
+        thread.deleteLater()
+        if not self._workers:
+            if self._quitting:
+                QtWidgets.QApplication.quit()
+            else:
+                self._set_stopped_ui()
 
     def _set_stopped_ui(self):
         self.statusBar.showMessage('Сканирование не запущено')
         self.pushButton_start.setDisabled(False)
         self.pushButton_stop.setDisabled(True)
+        self.pushButton_save.setDisabled(False)
 
+    @QtCore.pyqtSlot()
     def shutdown_and_quit(self):
-        self.stop_worker_scan(wait=True)
-        if any(thread.isRunning() for thread in self._threads):
-            self.addLogRow(f'{ctime()} - Выход будет выполнен после штатного завершения операции.')
-            for thread in self._threads:
-                try:
-                    thread.finished.connect(self._quit_if_all_stopped, QtCore.Qt.UniqueConnection)
-                except TypeError:
-                    pass
-        else:
-            QtWidgets.QApplication.quit()
-
-    def _quit_if_all_stopped(self):
-        if not any(thread.isRunning() for thread in self._threads):
+        self._quitting = True
+        self.stop_worker_scan()
+        if not self._workers:
             QtWidgets.QApplication.quit()
 
     def apply_settings(self, show_success=True):
+        if self._workers:
+            return False
         input_txt = self.lineEdit_import_path_text.text().strip()
         input_img = self.lineEdit_import_path_img.text().strip()
         output_txt = self.lineEdit_export_text_path.text().strip()
         output_img = self.lineEdit_export_img_path.text().strip()
-        restricted_paths = {
-            os.path.normcase(os.path.abspath(p)) for p in (output_txt, output_img) if p
-        }
-        if os.path.normcase(os.path.abspath(input_txt)) in restricted_paths or os.path.normcase(os.path.abspath(input_img)) in restricted_paths:
+        active = []
+        if self.checkBox_to_text.isChecked():
+            active.append((input_txt, output_txt))
+        if self.checkBox_to_wordImages.isChecked():
+            active.append((input_img, output_img))
+        if any(not source or not target for source, target in active):
+            self.addLogRow('Укажите папки импорта и экспорта для включённых режимов.')
+            return False
+        inputs = {canonical_path(source) for source, _ in active}
+        outputs = {canonical_path(target) for _, target in active}
+        if inputs & outputs:
             self.addLogRow('Пути входов и выходов не могут совпадать, настройки не были сохранены.')
             return False
 
-        cfg = self.agregator.cfg
+        previous = self.agregator.cfg
+        cfg = previous.copy()
         cfg['finecmd_path'] = self.lineEdit_finecmd_path.text().strip()
         cfg['input_folder_txt'] = input_txt
         cfg['input_folder_img'] = input_img
@@ -458,12 +492,14 @@ class Ui_MainWindow(object):
         cfg['toImgPrefix'] = self.lineEdit_img_prefix.text()
         cfg['dpi'] = self.spinBox_dpi.value()
         try:
+            self.agregator.cfg = cfg
             self.agregator.write_config_to_file()
-            self.agregator.read_create_config()
         except Exception as exc:
+            self.agregator.cfg = previous
             self.addLogRow(f'Ошибка сохранения настроек: {exc}')
             self.agregator.logger.exception('Ошибка сохранения настроек')
             return False
+        self.agregator._apply_config_values()
         if show_success:
             self.addLogRow('Настройки были сохранены')
         return True
@@ -481,19 +517,29 @@ def install_exception_hook(agregator):
 
 
 if __name__ == '__main__':
-    agregator = main_agregator()
-    install_exception_hook(agregator)
     app = QtWidgets.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    MainWindow = QtWidgets.QMainWindow()
+    home = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
+    lock = QtCore.QLockFile(os.path.join(home, 'converter.lock'))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        QtWidgets.QMessageBox.warning(None, 'PDFtoWORD', 'Программа уже запущена или папка недоступна для записи.')
+        sys.exit(1)
+    agregator = main_agregator()
+    install_exception_hook(agregator)
+    if '-retry_failed' in sys.argv:
+        with closing(JobState(agregator.job_state_path)) as state:
+            state.reset_failures()
+    window = QtWidgets.QMainWindow()
     ui = Ui_MainWindow()
-    ui.setupUi(MainWindow, agregator)
-    app.aboutToQuit.connect(lambda: ui.stop_worker_scan(wait=False))
+    ui.setupUi(window, agregator)
+    app.aboutToQuit.connect(ui.stop_worker_scan)
 
     if '-start_scan' in sys.argv:
         ui.start_worker_scan()
-        ui.tray.showMessage('PDF2WORD', 'Сканирование запущено', QtWidgets.QSystemTrayIcon.Information, 100)
-    else:
-        ui.mw.show()
+        if ui._workers:
+            ui.tray.showMessage('PDF2WORD', 'Сканирование запущено', QtWidgets.QSystemTrayIcon.Information, 100)
+    if not ui._workers:
+        window.show()
 
     sys.exit(app.exec_())
